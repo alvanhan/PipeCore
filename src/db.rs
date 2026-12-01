@@ -534,7 +534,11 @@ pub fn precheck(c: &Config, meta: &[Meta]) -> Result<()> {
         }
     }
     let inserts: Vec<&str> = if c.operation == "import" {
-        c.fields.iter().map(|f| f.column.as_str()).collect()
+        c.fields
+            .iter()
+            .filter(|f| !c.is_delete_flag(&f.column))
+            .map(|f| f.column.as_str())
+            .collect()
     } else if c.mutation.as_ref().is_some_and(|m| m.mode == "upsert") {
         c.mutation
             .as_ref()
@@ -756,6 +760,7 @@ async fn apply_transaction(
     let fields = c
         .fields
         .iter()
+        .filter(|f| !c.is_delete_flag(&f.column))
         .map(|f| db.q(&f.column))
         .collect::<Vec<_>>()
         .join(",");
@@ -821,13 +826,42 @@ async fn apply_transaction(
             }
             return Ok(());
         }
-        let n = db
-            .execute(&format!(
-                "INSERT INTO {table} ({fields}) SELECT {fields} FROM {stage}"
-            ))
-            .await?;
-        ensure!(n == spool.count, "Insert count mismatch");
-        report.summary.inserted_rows = n;
+        if let Some(df) = &c.delete_flag {
+            let f = c.fields.iter().find(|f| f.column == df.column).unwrap();
+            let df_col = db.q(&df.column);
+            let df_type = field_sql_type(f, meta, db.pg())?;
+            let df_val = crate::export::value_string(&df.value)?;
+            let mut param = db.param(1);
+            if db.pg() {
+                param.push_str("::text");
+            }
+            let pred = format!("({df_col} IS NULL OR {df_col} <> CAST({param} AS {df_type}))");
+            let expected = db
+                .scalar_bound(
+                    &format!("SELECT {} FROM {stage} WHERE {pred}", db.text("COUNT(*)")),
+                    std::slice::from_ref(&df_val),
+                )
+                .await?;
+            let n = if expected > 0 {
+                db.execute_bound(
+                    &format!("INSERT INTO {table} ({fields}) SELECT {fields} FROM {stage} WHERE {pred}"),
+                    std::slice::from_ref(&df_val),
+                )
+                .await?
+            } else {
+                0
+            };
+            ensure!(n == expected, "Insert count mismatch");
+            report.summary.inserted_rows = n;
+        } else {
+            let n = db
+                .execute(&format!(
+                    "INSERT INTO {table} ({fields}) SELECT {fields} FROM {stage}"
+                ))
+                .await?;
+            ensure!(n == spool.count, "Insert count mismatch");
+            report.summary.inserted_rows = n;
+        }
     } else {
         let m = c.mutation.as_ref().unwrap();
         let pg = db.pg();

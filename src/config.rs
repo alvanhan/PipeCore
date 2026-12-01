@@ -69,6 +69,8 @@ pub struct Config {
     pub mutation: Option<Mutation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replace_scope: Vec<Filter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_flag: Option<DeleteFlag>,
     pub workbook: Option<Workbook>,
     #[serde(default)]
     pub sheets: Vec<Sheet>,
@@ -396,9 +398,9 @@ fn check_header(sheet: &Sheet) -> Result<()> {
 }
 impl Config {
     pub fn is_delete_flag(&self, column: &str) -> bool {
-        self.mutation
+        self.delete_flag
             .as_ref()
-            .and_then(|m| m.delete_flag.as_ref())
+            .or_else(|| self.mutation.as_ref().and_then(|m| m.delete_flag.as_ref()))
             .is_some_and(|df| df.column == column)
     }
     pub fn read(path: &Path) -> Result<Self> {
@@ -724,6 +726,17 @@ impl Config {
                 );
             } else {
                 ensure!(self.mutation.is_none(), "Import cannot contain mutation");
+                if let Some(df) = &self.delete_flag {
+                    let has = |n: &str| self.fields.iter().any(|f| f.column == n);
+                    ensure!(
+                        has(&df.column)
+                            && !self.replace_scope.iter().any(|f| f.column == df.column)
+                            && (df.value.is_string()
+                                || df.value.is_number()
+                                || df.value.is_boolean()),
+                        "Invalid delete_flag configuration"
+                    );
+                }
             }
         }
         Ok(())
